@@ -13,6 +13,10 @@
 
 Search the [Brain Image Library](https://www.brainimagelibrary.org/) and read its light-sheet, fMOST, STPT and tracing volumes over HTTP. No download, no account, no local copy.
 
+Browse more open scientific datasets in the [Scigantic catalog](https://scigantic.com).
+
+## Quickstart
+
 ```python
 import scigantic_bil as bil
 
