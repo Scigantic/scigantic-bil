@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.7.2
+
+- `BilCatalog.load()` no longer fails when BIL's daily inventory listing
+  cannot be read. On 2026-12-16 the server answered 503 "Directory
+  temporarily unavailable" for `/inventory/daily/` for hours while the
+  inventory files themselves were served normally, so the first call in
+  any session raised. `load()` now takes the date from the parent
+  directory's listing, or failing that the newest inventory in the local
+  cache, and warns which one it loaded. With neither it raises the
+  listing's error as before. `available_inventory_dates()` is unchanged
+  and still raises.
+
 ## 0.7.1
 
 - A connect attempt is bounded at 10 s, separately from the read timeout.

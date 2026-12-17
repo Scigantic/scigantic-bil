@@ -5,8 +5,19 @@ import pytest
 import scigantic_bil as bil
 
 
+def _listed_dates() -> list[str]:
+    """The live listing, or a skip while BIL answers 503 for that one
+    directory (hours at a time, 2026-12-16): an outage there, not a bug here."""
+    try:
+        return bil.available_inventory_dates()
+    except bil.BilError as exc:
+        if "HTTP 503" in str(exc):
+            pytest.skip("BIL's inventory listing is answering 503")
+        raise
+
+
 def test_available_dates_are_sorted_yyyymmdd() -> None:
-    dates = bil.available_inventory_dates()
+    dates = _listed_dates()
     assert dates == sorted(dates)
     assert all(len(d) == 8 and d.isdigit() for d in dates)
     assert dates[-1] >= "20260731"
@@ -15,7 +26,7 @@ def test_available_dates_are_sorted_yyyymmdd() -> None:
 def test_catalog_loads_whole_archive(catalog: bil.BilCatalog) -> None:
     # 14,224 datasets on 2026-07-31; the archive only grows.
     assert len(catalog) >= 14_000
-    assert catalog.date == bil.available_inventory_dates()[-1]
+    assert catalog.date >= "20260927"
     assert "ace-cup-eel" in catalog
     d = catalog["ace-cup-eel"]
     assert d.url.startswith("https://download.brainimagelibrary.org/42/e4/42e4274e0579397f/")
@@ -131,3 +142,67 @@ def test_filter_extension_dot_is_optional(catalog: bil.BilCatalog) -> None:
     with_dot = catalog.filter(extension=".swc")
     assert with_dot and catalog.filter(extension="swc") == with_dot
     assert catalog.filter(extension="SWC") == with_dot
+
+
+def _listing_down(monkeypatch: pytest.MonkeyPatch, parent_down: bool = False) -> None:
+    """BIL's 503 on the daily listing (2026-12-16); everything else is real."""
+    from scigantic_bil import catalog as mod
+
+    real = mod.send
+
+    def send(method: str, url: str, *args: object, **kwargs: object):  # type: ignore[no-untyped-def]
+        if url == mod._INVENTORY_DIR or (parent_down and url == mod._INVENTORY_PARENT):
+            raise bil.BilError(f"HTTP 503 for {url}: Directory temporarily unavailable")
+        return real(method, url, *args, **kwargs)
+
+    monkeypatch.setattr(mod, "send", send)
+
+
+def test_load_survives_listing_outage_via_parent_directory(
+    catalog: bil.BilCatalog, monkeypatch: pytest.MonkeyPatch, tmp_path: object
+) -> None:
+    from pathlib import Path
+
+    bil.enable_cache(cache_dir=str(Path(str(tmp_path)) / "cold"))  # nothing on disk
+    try:
+        _listing_down(monkeypatch)
+        with pytest.warns(UserWarning, match="parent directory reports"):
+            cat = bil.BilCatalog.load()
+        assert cat.date == catalog.date and len(cat) == len(catalog)
+    finally:
+        bil.enable_cache(cache_dir=str(Path(str(tmp_path)).parent / "bil-cache0"))
+
+
+def test_load_survives_listing_outage_via_cache(
+    catalog: bil.BilCatalog, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _listing_down(monkeypatch, parent_down=True)
+    with pytest.warns(UserWarning, match="from the local cache"):
+        cat = bil.BilCatalog.load()
+    assert cat.date == catalog.date and len(cat) == len(catalog)
+
+
+def test_load_raises_the_listing_error_when_nothing_else_answers(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: object
+) -> None:
+    from pathlib import Path
+
+    bil.enable_cache(cache_dir=str(Path(str(tmp_path)) / "cold"))
+    try:
+        _listing_down(monkeypatch, parent_down=True)
+        with pytest.raises(bil.BilError, match="inventory/daily/"):
+            bil.BilCatalog.load()
+    finally:
+        bil.enable_cache(cache_dir=str(Path(str(tmp_path)).parent / "bil-cache0"))
+
+
+def test_parent_listing_date_parse(monkeypatch: pytest.MonkeyPatch) -> None:
+    from scigantic_bil import catalog as mod
+
+    class R:
+        text = '<a href="daily/">daily/</a>      27-Sep-2026 08:50       -\n<a href="datasets/">datasets/</a>  01-Aug-2026 10:30  -'
+
+    monkeypatch.setattr(mod, "send", lambda *a, **k: R())
+    assert mod._date_from_parent_listing() == "20260927"
+    R.text = "<html>nothing here</html>"
+    assert mod._date_from_parent_listing() is None

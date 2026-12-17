@@ -18,5 +18,5 @@ keywords:
   - "fmost"
   - "stpt"
   - "ome-zarr"
-version: "0.7.1"
-date-released: '2026-11-22'
+version: "0.7.2"
+date-released: '2026-12-16'
