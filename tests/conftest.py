@@ -37,6 +37,9 @@ def pytest_report_header() -> list[str]:
     return [f"BIL hosts unreachable, tests that need them will skip: {', '.join(_DOWN)}"] if _DOWN else []
 
 
+# The title of the page BIL's download server sends with that 503.
+_LISTING_503 = "Directory temporarily unavailable"
+
 # Hosts from _DOWN that the running test tried and failed to reach.
 _hit: list[str] = []
 
@@ -73,7 +76,14 @@ def _outage_skip(exc: BaseException | None) -> pytest.skip.Exception | None:
     (whatever the test then raised: the CLI turns the error into an exit
     code), or when the error itself names one (zarr and fsspec open their
     own connections). None for anything else, which still fails."""
-    if exc is None or not _DOWN or isinstance(exc, pytest.skip.Exception):
+    if exc is None or isinstance(exc, pytest.skip.Exception):
+        return None
+    if isinstance(exc, bil.BilError) and _LISTING_503 in str(exc):
+        # The host answers, but refuses to list some directories: on
+        # 2026-12-16 the inventory listing and some dataset folders gave
+        # this 503 for hours while others, and every file, were served.
+        return pytest.skip.Exception("BIL is answering 503 for a directory listing")
+    if not _DOWN:
         return None
     down = _hit[0] if _hit else next((h for h in _DOWN if h in str(exc)), None)
     return pytest.skip.Exception(f"{down} is unreachable") if down else None

@@ -21,7 +21,9 @@ import csv
 import io
 import os
 import re
+import time
 import uuid
+import warnings
 from collections import Counter
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Iterable, Iterator
@@ -36,6 +38,11 @@ if TYPE_CHECKING:
 _INVENTORY_DIR = f"{DOWNLOAD_BASE}/inventory/daily/"
 _DAILY_RE = re.compile(r'href="((\d{8})\.tsv)"')
 _DATE_RE = re.compile(r"\d{8}")
+_INVENTORY_PARENT = f"{DOWNLOAD_BASE}/inventory/"
+# The parent listing's row for daily/: its modification time is the day the
+# newest inventory file was added.
+_PARENT_ROW_RE = re.compile(r'href="daily/".*?(\d{2})-([A-Za-z]{3})-(\d{4})')
+_MONTHS = ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec")
 
 _LIGHT_SHEET_TERMS = ("light sheet", "lightsheet", "LSFM")
 
@@ -48,6 +55,80 @@ def available_inventory_dates() -> list[str]:
     if not dates:
         raise BilError(f"no daily inventory files found at {_INVENTORY_DIR}")
     return dates
+
+
+# When the listing last failed, and with what. A failed listing costs its
+# full retry budget (about 30 s on a 503), so for the next few minutes
+# load() goes straight to the fallback rather than paying that on every call.
+_LISTING_RETRY_AFTER = 300.0
+_listing_failure: tuple[float, BilError] | None = None
+
+
+def _newest_listed_date() -> str:
+    global _listing_failure
+    failure = _listing_failure
+    if failure and time.monotonic() - failure[0] < _LISTING_RETRY_AFTER:
+        raise failure[1]
+    try:
+        date = available_inventory_dates()[-1]
+    except BilError as exc:
+        _listing_failure = (time.monotonic(), exc)
+        raise
+    _listing_failure = None
+    return date
+
+
+def _date_from_parent_listing() -> str | None:
+    """The newest inventory date as the parent directory reports it, or None.
+    A directory's modification time also moves when a file is removed, so the
+    caller must still find a file for that date."""
+    try:
+        resp = send("GET", _INVENTORY_PARENT, timeout=60.0)
+    except BilError:
+        return None
+    m = _PARENT_ROW_RE.search(resp.text)
+    if not m or m.group(2).lower() not in _MONTHS:
+        return None
+    return f"{m.group(3)}{_MONTHS.index(m.group(2).lower()) + 1:02d}{m.group(1)}"
+
+
+def _newest_cached_date() -> str | None:
+    if not cache.is_cache_enabled():
+        return None
+    dates = [p.name[10:18] for p in cache.cache_dir().glob("inventory-*.tsv")]
+    dates = [d for d in dates if _DATE_RE.fullmatch(d)]
+    return max(dates) if dates else None
+
+
+def _load_without_listing(listing_error: BilError) -> tuple[str, str]:
+    """``(date, tsv)`` when the daily listing cannot be read. BIL's server
+    answers 503 "Directory temporarily unavailable" for that one directory
+    for hours at a time (seen 2026-12-16) while the files in it, and the
+    parent listing, are served normally. Tries the date the parent listing
+    gives, then the newest inventory already on disk; with neither, raises
+    the listing's own error."""
+    hinted = _date_from_parent_listing()
+    if hinted:
+        try:
+            text = _inventory_text(hinted)
+        except BilError:
+            pass
+        else:
+            warnings.warn(
+                f"BIL's inventory listing is unavailable ({_INVENTORY_DIR}); loaded the "
+                f"{hinted} inventory, the date its parent directory reports as newest.",
+                stacklevel=3,
+            )
+            return hinted, text
+    cached = _newest_cached_date()
+    if cached:
+        warnings.warn(
+            f"BIL's inventory listing is unavailable ({_INVENTORY_DIR}); loaded the "
+            f"{cached} inventory from the local cache, which may not be the newest.",
+            stacklevel=3,
+        )
+        return cached, _inventory_text(cached)
+    raise listing_error
 
 
 def _inventory_text(date: str, refresh: bool = False) -> str:
@@ -96,9 +177,16 @@ class BilCatalog:
     @classmethod
     def load(cls, date: str | None = None, refresh: bool = False) -> BilCatalog:
         """Load the inventory for ``date`` (``YYYYMMDD``), or the newest one
-        BIL serves. ``refresh=True`` re-downloads even if cached."""
+        BIL serves. ``refresh=True`` re-downloads even if cached. If the
+        listing that names the newest one cannot be read, loads the date the
+        parent directory reports, or the newest cached inventory, and warns;
+        ``.date`` always says which inventory was loaded."""
         if date is None:
-            date = available_inventory_dates()[-1]
+            try:
+                date = _newest_listed_date()
+            except BilError as exc:
+                date, text = _load_without_listing(exc)
+                return cls.from_tsv(text, date=date)
         text = _inventory_text(date, refresh=refresh)
         return cls.from_tsv(text, date=date)
 
