@@ -21,6 +21,7 @@ import csv
 import io
 import os
 import re
+import time
 import uuid
 import warnings
 from collections import Counter
@@ -54,6 +55,27 @@ def available_inventory_dates() -> list[str]:
     if not dates:
         raise BilError(f"no daily inventory files found at {_INVENTORY_DIR}")
     return dates
+
+
+# When the listing last failed, and with what. A failed listing costs its
+# full retry budget (about 30 s on a 503), so for the next few minutes
+# load() goes straight to the fallback rather than paying that on every call.
+_LISTING_RETRY_AFTER = 300.0
+_listing_failure: tuple[float, BilError] | None = None
+
+
+def _newest_listed_date() -> str:
+    global _listing_failure
+    failure = _listing_failure
+    if failure and time.monotonic() - failure[0] < _LISTING_RETRY_AFTER:
+        raise failure[1]
+    try:
+        date = available_inventory_dates()[-1]
+    except BilError as exc:
+        _listing_failure = (time.monotonic(), exc)
+        raise
+    _listing_failure = None
+    return date
 
 
 def _date_from_parent_listing() -> str | None:
@@ -161,7 +183,7 @@ class BilCatalog:
         ``.date`` always says which inventory was loaded."""
         if date is None:
             try:
-                date = available_inventory_dates()[-1]
+                date = _newest_listed_date()
             except BilError as exc:
                 date, text = _load_without_listing(exc)
                 return cls.from_tsv(text, date=date)

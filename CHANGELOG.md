@@ -11,6 +11,9 @@
   cache, and warns which one it loaded. With neither it raises the
   listing's error as before. `available_inventory_dates()` is unchanged
   and still raises.
+- After the listing fails, `load()` does not ask for it again for five
+  minutes, so only the first call in an outage waits out the retries
+  (about 30 s).
 
 ## 0.7.1
 

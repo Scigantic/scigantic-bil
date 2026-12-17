@@ -149,6 +149,7 @@ def _listing_down(monkeypatch: pytest.MonkeyPatch, parent_down: bool = False) ->
     from scigantic_bil import catalog as mod
 
     real = mod.send
+    monkeypatch.setattr(mod, "_listing_failure", None)
 
     def send(method: str, url: str, *args: object, **kwargs: object):  # type: ignore[no-untyped-def]
         if url == mod._INVENTORY_DIR or (parent_down and url == mod._INVENTORY_PARENT):
@@ -180,6 +181,35 @@ def test_load_survives_listing_outage_via_cache(
     with pytest.warns(UserWarning, match="from the local cache"):
         cat = bil.BilCatalog.load()
     assert cat.date == catalog.date and len(cat) == len(catalog)
+
+
+def test_a_failed_listing_is_not_asked_again_at_once(
+    catalog: bil.BilCatalog, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from scigantic_bil import catalog as mod
+
+    asked: list[str] = []
+    real = mod.send
+
+    def send(method: str, url: str, *args: object, **kwargs: object):  # type: ignore[no-untyped-def]
+        if url == mod._INVENTORY_DIR:
+            asked.append(url)
+            raise bil.BilError(f"HTTP 503 for {url}: Directory temporarily unavailable")
+        return real(method, url, *args, **kwargs)
+
+    monkeypatch.setattr(mod, "send", send)
+    monkeypatch.setattr(mod, "_listing_failure", None)
+    with pytest.warns(UserWarning):
+        bil.BilCatalog.load()
+        bil.BilCatalog.load()
+    assert len(asked) == 1
+    # Once the wait has passed, the listing is asked again.
+    failed = mod._listing_failure
+    assert failed is not None
+    monkeypatch.setattr(mod, "_listing_failure", (failed[0] - 301.0, failed[1]))
+    with pytest.warns(UserWarning):
+        bil.BilCatalog.load()
+    assert len(asked) == 2
 
 
 def test_load_raises_the_listing_error_when_nothing_else_answers(
